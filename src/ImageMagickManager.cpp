@@ -120,7 +120,7 @@ void ImageMagickManager::detectLocalEngine()
 QNetworkRequest ImageMagickManager::makeNetworkRequest(const QUrl& url, int timeoutMs) const
 {
     QNetworkRequest req(url);
-    req.setHeader(QNetworkRequest::UserAgentHeader, QStringLiteral("PhotoZipperCpp/1.0 (Qt6)"));
+    req.setHeader(QNetworkRequest::UserAgentHeader, QStringLiteral("PhotoZipperCpp/1.1 (Qt6)"));
     // Avoid Qt6 Schannel + HTTP/2 disconnects behind local HTTP/SOCKS proxies
     req.setAttribute(QNetworkRequest::Http2AllowedAttribute, false);
     req.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::NoLessSafeRedirectPolicy);

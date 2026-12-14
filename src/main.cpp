@@ -50,7 +50,7 @@ int main(int argc, char *argv[])
     QNetworkProxyFactory::setUseSystemConfiguration(true);
     app.setOrganizationName(QStringLiteral("PhotoZipper"));
     app.setApplicationName(QStringLiteral("PhotoZipperCpp"));
-    app.setApplicationVersion(QStringLiteral("1.0.0"));
+    app.setApplicationVersion(QStringLiteral("1.1.0"));
     app.setWindowIcon(QIcon(QStringLiteral(":/icons/app_icon.png")));
 
     ThemeManager themeMgr;

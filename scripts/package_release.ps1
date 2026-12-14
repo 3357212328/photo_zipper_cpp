@@ -1,5 +1,5 @@
 param(
-    [string]$Version = "v1.0.0",
+    [string]$Version = "v1.1.0",
     [string]$BuildDir = (Join-Path $PSScriptRoot "..\build"),
     [string]$OutDir = (Join-Path $PSScriptRoot "..\dist"),
     [string]$WinDeployQt = "D:\Qt\6.8.3\msvc2022_64\bin\windeployqt.exe"

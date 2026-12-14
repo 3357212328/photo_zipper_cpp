@@ -212,7 +212,7 @@ ApplicationWindow {
                     border.color: Theme.accentSoftBorder
                     Text {
                         anchors.centerIn: parent
-                        text: "v1.0"
+                        text: "v1.1"
                         font.family: "Segoe UI"
                         font.pixelSize: 10
                         font.bold: true
