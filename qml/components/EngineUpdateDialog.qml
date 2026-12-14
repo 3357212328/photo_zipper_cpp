@@ -550,6 +550,7 @@ Popup {
             RowLayout {
                 Layout.fillWidth: true
                 Text {
+                    id: statusTxt
                     Layout.fillWidth: true
                     elide: Text.ElideRight
                     text: engineManager ? engineManager.statusMessage : ""
@@ -557,6 +558,16 @@ Popup {
                     font.pixelSize: 12
                     font.bold: true
                     color: Theme.accent
+
+                    MouseArea {
+                        id: statusTipMa
+                        anchors.fill: parent
+                        hoverEnabled: true
+                        acceptedButtons: Qt.NoButton
+                    }
+
+                    ToolTip.visible: statusTipMa.containsMouse && statusTxt.truncated
+                    ToolTip.text: statusTxt.text
                 }
 
                 Rectangle {

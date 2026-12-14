@@ -64,7 +64,13 @@ signals:
 
 private:
     void setStatus(const QString& msg);
-    void startDownloadUrl(const QString& url, const QString& targetTag, const QString& quantum);
+    QNetworkRequest makeNetworkRequest(const QUrl& url, int timeoutMs = 15000) const;
+    void fetchReleasesFromAtom(int maxCount, const QString& apiErrorSummary);
+    void resolveAssetAndDownload(const QString& tagName, const QString& quantum);
+    void saveCachedReleases(const QVariantList& list, const QString& etag) const;
+    QVariantList loadCachedReleases(QString* outEtag = nullptr) const;
+    static QString friendlyNetworkError(QNetworkReply* reply);
+    void startDownloadUrl(const QString& url, const QString& targetTag, const QString& quantum, const QString& fallbackUrl = QString());
     bool extractAndSlimReplace(const QString& archivePath, const QString& targetTag, const QString& quantum, QString& errorMsg);
     bool slimAndReplaceFromExtractedDir(const QString& sourceRoot, QString& detectedVer, QString& errorMsg);
     QString findAssetUrlForRelease(const QVariantMap& releaseMap, const QString& quantum) const;

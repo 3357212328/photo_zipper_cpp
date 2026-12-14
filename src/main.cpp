@@ -6,6 +6,7 @@
 #include <QSGRendererInterface>
 #include <QSurfaceFormat>
 #include <QImageReader>
+#include <QNetworkProxyFactory>
 #include <QIcon>
 #include <QFileInfo>
 #include <QDir>
@@ -46,6 +47,7 @@ int main(int argc, char *argv[])
     QQuickStyle::setStyle(QStringLiteral("Basic"));
 
     QGuiApplication app(argc, argv);
+    QNetworkProxyFactory::setUseSystemConfiguration(true);
     app.setOrganizationName(QStringLiteral("PhotoZipper"));
     app.setApplicationName(QStringLiteral("PhotoZipperCpp"));
     app.setApplicationVersion(QStringLiteral("1.0.0"));
@@ -213,6 +215,23 @@ int main(int argc, char *argv[])
             });
             return app.exec();
         }
+    }
+
+    if (app.arguments().contains(QStringLiteral("--test-fetch-releases"))) {
+        QObject::connect(&engineMgr, &ImageMagickManager::busyChanged, &app, [&]() {
+            if (!engineMgr.isFetchingReleases()) {
+                qInfo() << "FETCH_RELEASES_RESULT: count=" << engineMgr.availableReleases().size()
+                        << "latest=" << engineMgr.latestVersionTag()
+                        << "status=" << engineMgr.statusMessage();
+                QTimer::singleShot(100, &app, &QCoreApplication::quit);
+            }
+        });
+        QTimer::singleShot(25000, &app, [&]() {
+            qWarning() << "FETCH_RELEASES_TIMEOUT: status=" << engineMgr.statusMessage();
+            QCoreApplication::exit(1);
+        });
+        QTimer::singleShot(200, &engineMgr, [&]() { engineMgr.fetchReleases(20); });
+        return app.exec();
     }
 
     if (app.arguments().contains(QStringLiteral("--test-engine-update"))) {

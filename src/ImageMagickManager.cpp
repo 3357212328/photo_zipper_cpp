@@ -11,6 +11,7 @@
 #include <QProcess>
 #include <QRegularExpression>
 #include <QSettings>
+#include <QXmlStreamReader>
 #include <QtConcurrent>
 
 ImageMagickManager::ImageMagickManager(QObject* parent)
@@ -116,6 +117,64 @@ void ImageMagickManager::detectLocalEngine()
     emit releasesChanged();
 }
 
+QNetworkRequest ImageMagickManager::makeNetworkRequest(const QUrl& url, int timeoutMs) const
+{
+    QNetworkRequest req(url);
+    req.setHeader(QNetworkRequest::UserAgentHeader, QStringLiteral("PhotoZipperCpp/1.0 (Qt6)"));
+    // Avoid Qt6 Schannel + HTTP/2 disconnects behind local HTTP/SOCKS proxies
+    req.setAttribute(QNetworkRequest::Http2AllowedAttribute, false);
+    req.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::NoLessSafeRedirectPolicy);
+    req.setTransferTimeout(timeoutMs);
+    return req;
+}
+
+void ImageMagickManager::saveCachedReleases(const QVariantList& list, const QString& etag) const
+{
+    QSettings settings(QStringLiteral("PhotoZipper"), QStringLiteral("PhotoZipperCpp"));
+    settings.setValue(QStringLiteral("engine/cachedReleasesJson"),
+                      QString::fromUtf8(QJsonDocument::fromVariant(list).toJson(QJsonDocument::Compact)));
+    if (!etag.isEmpty()) {
+        settings.setValue(QStringLiteral("engine/cachedReleasesEtag"), etag);
+    }
+}
+
+QVariantList ImageMagickManager::loadCachedReleases(QString* outEtag) const
+{
+    QSettings settings(QStringLiteral("PhotoZipper"), QStringLiteral("PhotoZipperCpp"));
+    if (outEtag) {
+        *outEtag = settings.value(QStringLiteral("engine/cachedReleasesEtag")).toString();
+    }
+    const QString jsonStr = settings.value(QStringLiteral("engine/cachedReleasesJson")).toString();
+    if (jsonStr.isEmpty()) return {};
+    const QJsonDocument doc = QJsonDocument::fromJson(jsonStr.toUtf8());
+    return doc.isArray() ? doc.toVariant().toList() : QVariantList{};
+}
+
+QString ImageMagickManager::friendlyNetworkError(QNetworkReply* reply)
+{
+    if (!reply) return QStringLiteral("未知网络错误");
+    const int httpStatus = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+    if (httpStatus == 403 || httpStatus == 429) {
+        return QStringLiteral("GitHub API 限流 (HTTP %1)").arg(httpStatus);
+    }
+    switch (reply->error()) {
+    case QNetworkReply::TimeoutError:
+    case QNetworkReply::OperationCanceledError:
+        return QStringLiteral("网络请求超时");
+    case QNetworkReply::ProxyConnectionRefusedError:
+    case QNetworkReply::ProxyConnectionClosedError:
+    case QNetworkReply::ProxyNotFoundError:
+    case QNetworkReply::ProxyTimeoutError:
+        return QStringLiteral("系统代理连接失败");
+    case QNetworkReply::HostNotFoundError:
+    case QNetworkReply::ConnectionRefusedError:
+    case QNetworkReply::RemoteHostClosedError:
+        return QStringLiteral("无法连接 GitHub 服务器");
+    default:
+        return reply->errorString();
+    }
+}
+
 void ImageMagickManager::fetchReleases(int maxCount)
 {
     if (m_isFetchingReleases) return;
@@ -123,26 +182,43 @@ void ImageMagickManager::fetchReleases(int maxCount)
     emit busyChanged();
     setStatus(QStringLiteral("正在从 GitHub 获取 ImageMagick 官方版本列表..."));
 
+    m_netManager.clearConnectionCache();
+    m_netManager.clearAccessCache();
+
+    QString cachedEtag;
+    const QVariantList cachedList = loadCachedReleases(&cachedEtag);
+
     QUrl url(QStringLiteral("https://api.github.com/repos/ImageMagick/ImageMagick/releases?per_page=%1").arg(maxCount));
-    QNetworkRequest req(url);
-    req.setHeader(QNetworkRequest::UserAgentHeader, QStringLiteral("PhotoZipperCpp/1.0 (Qt6)"));
+    QNetworkRequest req = makeNetworkRequest(url, 12000);
     req.setRawHeader("Accept", "application/vnd.github+json");
+    if (!cachedEtag.isEmpty() && !cachedList.isEmpty()) {
+        req.setRawHeader("If-None-Match", cachedEtag.toUtf8());
+    }
 
     QNetworkReply* reply = m_netManager.get(req);
-    connect(reply, &QNetworkReply::finished, this, [this, reply]() {
+    connect(reply, &QNetworkReply::finished, this, [this, reply, maxCount, cachedList]() {
         reply->deleteLater();
-        m_isFetchingReleases = false;
-        emit busyChanged();
+        const int httpStatus = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+
+        if (httpStatus == 304 && !cachedList.isEmpty()) {
+            m_availableReleases = cachedList;
+            m_latestVersionTag = m_availableReleases.first().toMap().value(QStringLiteral("tag")).toString();
+            m_isFetchingReleases = false;
+            emit busyChanged();
+            setStatus(QStringLiteral("已获取 %1 个官方版本，最新版: %2").arg(m_availableReleases.size()).arg(m_latestVersionTag));
+            emit releasesChanged();
+            return;
+        }
 
         if (reply->error() != QNetworkReply::NoError) {
-            setStatus(QStringLiteral("获取版本列表失败: %1").arg(reply->errorString()));
+            fetchReleasesFromAtom(maxCount, friendlyNetworkError(reply));
             return;
         }
 
         const QByteArray data = reply->readAll();
         const QJsonDocument doc = QJsonDocument::fromJson(data);
         if (!doc.isArray()) {
-            setStatus(QStringLiteral("GitHub API 返回格式异常"));
+            fetchReleasesFromAtom(maxCount, QStringLiteral("GitHub API 返回格式异常"));
             return;
         }
 
@@ -193,18 +269,146 @@ void ImageMagickManager::fetchReleases(int maxCount)
                 item.insert(QStringLiteral("date"), publishedAt);
                 item.insert(QStringLiteral("assets"), assetsByQuantum);
                 item.insert(QStringLiteral("sizes"), sizeByQuantum);
+                item.insert(QStringLiteral("fromAtom"), false);
                 parsedList.append(item);
             }
         }
 
-        m_availableReleases = parsedList;
-        if (!m_availableReleases.isEmpty()) {
-            m_latestVersionTag = m_availableReleases.first().toMap().value(QStringLiteral("tag")).toString();
-            setStatus(QStringLiteral("已获取 %1 个官方版本，最新版: %2").arg(m_availableReleases.size()).arg(m_latestVersionTag));
-        } else {
-            setStatus(QStringLiteral("未找到适用的 Windows x64 Portable 版本"));
+        if (parsedList.isEmpty()) {
+            fetchReleasesFromAtom(maxCount, QStringLiteral("API 未返回可用的 Windows x64 便携包"));
+            return;
         }
+
+        const QString etag = QString::fromUtf8(reply->rawHeader("ETag")).trimmed();
+        saveCachedReleases(parsedList, etag);
+
+        m_availableReleases = parsedList;
+        m_latestVersionTag = m_availableReleases.first().toMap().value(QStringLiteral("tag")).toString();
+        m_isFetchingReleases = false;
+        emit busyChanged();
+        setStatus(QStringLiteral("已获取 %1 个官方版本，最新版: %2").arg(m_availableReleases.size()).arg(m_latestVersionTag));
         emit releasesChanged();
+    });
+}
+
+void ImageMagickManager::fetchReleasesFromAtom(int maxCount, const QString& apiErrorSummary)
+{
+    setStatus(QStringLiteral("GitHub API 暂时不可用，正在切换官方网页源获取版本列表..."));
+    m_netManager.clearConnectionCache();
+
+    QNetworkRequest req = makeNetworkRequest(QUrl(QStringLiteral("https://github.com/ImageMagick/ImageMagick/releases.atom")), 12000);
+    req.setRawHeader("Accept", "application/atom+xml, application/xml;q=0.9, */*;q=0.8");
+
+    QNetworkReply* reply = m_netManager.get(req);
+    connect(reply, &QNetworkReply::finished, this, [this, reply, maxCount, apiErrorSummary]() {
+        reply->deleteLater();
+        m_isFetchingReleases = false;
+
+        if (reply->error() != QNetworkReply::NoError) {
+            const QString atomErr = friendlyNetworkError(reply);
+            const QVariantList cached = loadCachedReleases();
+            if (!cached.isEmpty()) {
+                m_availableReleases = cached;
+                m_latestVersionTag = m_availableReleases.first().toMap().value(QStringLiteral("tag")).toString();
+                emit busyChanged();
+                setStatus(QStringLiteral("在线源暂不可用（%1），已加载本地缓存列表").arg(atomErr));
+                emit releasesChanged();
+                return;
+            }
+            emit busyChanged();
+            setStatus(QStringLiteral("获取版本列表失败：%1 / 网页源：%2（请检查网络或代理设置后重试）")
+                          .arg(apiErrorSummary, atomErr));
+            return;
+        }
+
+        QString existingEtag;
+        const QVariantList cached = loadCachedReleases(&existingEtag);
+        QHash<QString, QVariantMap> cachedByTag;
+        for (const QVariant& v : cached) {
+            const QVariantMap m = v.toMap();
+            cachedByTag.insert(m.value(QStringLiteral("tag")).toString(), m);
+        }
+
+        static const QRegularExpression tagRe(QStringLiteral(R"(^[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9]+)?$)"));
+        static const QRegularExpression linkTagRe(QStringLiteral(R"(/releases/tag/([^/?#]+))"));
+
+        QVariantList parsedList;
+        QXmlStreamReader xml(reply->readAll());
+        bool inEntry = false;
+        QString entryTitle;
+        QString entryUpdated;
+        QString entryLink;
+
+        while (!xml.atEnd()) {
+            xml.readNext();
+            if (xml.isStartElement()) {
+                const QStringView name = xml.name();
+                if (name == QLatin1String("entry")) {
+                    inEntry = true;
+                    entryTitle.clear();
+                    entryUpdated.clear();
+                    entryLink.clear();
+                } else if (inEntry && name == QLatin1String("title")) {
+                    entryTitle = xml.readElementText().trimmed();
+                } else if (inEntry && name == QLatin1String("updated")) {
+                    entryUpdated = xml.readElementText().trimmed().left(10);
+                } else if (inEntry && name == QLatin1String("link") && entryLink.isEmpty()) {
+                    entryLink = xml.attributes().value(QLatin1String("href")).toString();
+                }
+            } else if (xml.isEndElement() && xml.name() == QLatin1String("entry")) {
+                inEntry = false;
+                QString tag = entryTitle;
+                if (!tagRe.match(tag).hasMatch() && !entryLink.isEmpty()) {
+                    const auto m = linkTagRe.match(entryLink);
+                    if (m.hasMatch()) tag = m.captured(1);
+                }
+                if (tagRe.match(tag).hasMatch()) {
+                    QVariantMap item;
+                    if (cachedByTag.contains(tag)) {
+                        item = cachedByTag.value(tag);
+                    } else {
+                        QVariantMap assetsByQuantum;
+                        for (const QString& q : {QStringLiteral("Q8"), QStringLiteral("Q16"), QStringLiteral("Q16-HDRI")}) {
+                            assetsByQuantum.insert(
+                                q,
+                                QStringLiteral("https://github.com/ImageMagick/ImageMagick/releases/download/%1/ImageMagick-%1-portable-%2-x64.7z")
+                                    .arg(tag, q));
+                        }
+                        item.insert(QStringLiteral("tag"), tag);
+                        item.insert(QStringLiteral("name"), tag);
+                        item.insert(QStringLiteral("date"), entryUpdated);
+                        item.insert(QStringLiteral("assets"), assetsByQuantum);
+                        item.insert(QStringLiteral("sizes"), QVariantMap());
+                        item.insert(QStringLiteral("fromAtom"), true);
+                    }
+                    parsedList.append(item);
+                    if (parsedList.size() >= maxCount) break;
+                }
+            }
+        }
+
+        if (parsedList.isEmpty()) {
+            if (!cached.isEmpty()) {
+                m_availableReleases = cached;
+                m_latestVersionTag = m_availableReleases.first().toMap().value(QStringLiteral("tag")).toString();
+                emit busyChanged();
+                setStatus(QStringLiteral("在线源未解析到有效版本，已加载本地缓存列表"));
+                emit releasesChanged();
+                return;
+            }
+            emit busyChanged();
+            setStatus(QStringLiteral("获取版本列表失败：%1（网页源未解析到有效版本）").arg(apiErrorSummary));
+            return;
+        }
+
+        saveCachedReleases(parsedList, existingEtag);
+        m_availableReleases = parsedList;
+        m_latestVersionTag = m_availableReleases.first().toMap().value(QStringLiteral("tag")).toString();
+        setStatus(QStringLiteral("已获取 %1 个官方版本（网页源），最新版: %2")
+                      .arg(m_availableReleases.size())
+                      .arg(m_latestVersionTag));
+        emit releasesChanged();
+        emit busyChanged();
     });
 }
 
@@ -243,24 +447,77 @@ void ImageMagickManager::installVersion(const QString& tagName, const QString& q
     const QString targetQuantum = quantum.isEmpty() ? m_preferredQuantum : quantum;
 
     QString downloadUrl;
+    bool fromAtom = true;
     for (const QVariant& v : m_availableReleases) {
         const QVariantMap map = v.toMap();
         if (map.value(QStringLiteral("tag")).toString() == tagName) {
+            fromAtom = map.value(QStringLiteral("fromAtom"), true).toBool();
             downloadUrl = findAssetUrlForRelease(map, targetQuantum);
             break;
         }
     }
 
-    if (downloadUrl.isEmpty()) {
-        // Fallback direct URL pattern used by ImageMagick GitHub releases
-        downloadUrl = QStringLiteral("https://github.com/ImageMagick/ImageMagick/releases/download/%1/ImageMagick-%1-portable-%2-x64.7z")
-                          .arg(tagName, targetQuantum);
+    if (!fromAtom && !downloadUrl.isEmpty()) {
+        startDownloadUrl(downloadUrl, tagName, targetQuantum);
+        return;
     }
 
-    startDownloadUrl(downloadUrl, tagName, targetQuantum);
+    resolveAssetAndDownload(tagName, targetQuantum);
 }
 
-void ImageMagickManager::startDownloadUrl(const QString& url, const QString& targetTag, const QString& quantum)
+void ImageMagickManager::resolveAssetAndDownload(const QString& tagName, const QString& quantum)
+{
+    m_isBusy = true;
+    m_downloadProgress = 0.0;
+    emit busyChanged();
+    emit progressChanged();
+    setStatus(QStringLiteral("正在解析 ImageMagick %1 (%2) 下载地址...").arg(tagName, quantum));
+
+    m_netManager.clearConnectionCache();
+    const QUrl expUrl(QStringLiteral("https://github.com/ImageMagick/ImageMagick/releases/expanded_assets/%1").arg(tagName));
+    QNetworkReply* reply = m_netManager.get(makeNetworkRequest(expUrl, 12000));
+    m_activeDownload = reply;
+
+    connect(reply, &QNetworkReply::finished, this, [this, reply, tagName, quantum]() {
+        reply->deleteLater();
+        m_activeDownload.clear();
+
+        const QString direct7z = QStringLiteral("https://github.com/ImageMagick/ImageMagick/releases/download/%1/ImageMagick-%1-portable-%2-x64.7z")
+                                     .arg(tagName, quantum);
+        const QString directZip = QStringLiteral("https://github.com/ImageMagick/ImageMagick/releases/download/%1/ImageMagick-%1-portable-%2-x64.zip")
+                                      .arg(tagName, quantum);
+
+        if (reply->error() == QNetworkReply::OperationCanceledError) {
+            m_isBusy = false;
+            emit busyChanged();
+            setStatus(QStringLiteral("已取消操作"));
+            emit installationFinished(false, m_statusMessage);
+            return;
+        }
+
+        if (reply->error() == QNetworkReply::NoError) {
+            const QString html = QString::fromUtf8(reply->readAll());
+            QStringList tryQuantums{quantum};
+            for (const QString& q : {QStringLiteral("Q8"), QStringLiteral("Q16"), QStringLiteral("Q16-HDRI")}) {
+                if (!tryQuantums.contains(q)) tryQuantums.append(q);
+            }
+            for (const QString& q : std::as_const(tryQuantums)) {
+                const QRegularExpression hrefRe(
+                    QStringLiteral(R"((/ImageMagick/ImageMagick/releases/download/[^"'\s]*portable-%1-x64\.(?:7z|zip)))")
+                        .arg(QRegularExpression::escape(q)));
+                const auto m = hrefRe.match(html);
+                if (m.hasMatch()) {
+                    startDownloadUrl(QStringLiteral("https://github.com") + m.captured(1), tagName, q);
+                    return;
+                }
+            }
+        }
+
+        startDownloadUrl(direct7z, tagName, quantum, directZip);
+    });
+}
+
+void ImageMagickManager::startDownloadUrl(const QString& url, const QString& targetTag, const QString& quantum, const QString& fallbackUrl)
 {
     m_isBusy = true;
     m_downloadProgress = 0.0;
@@ -268,9 +525,10 @@ void ImageMagickManager::startDownloadUrl(const QString& url, const QString& tar
     emit progressChanged();
     setStatus(QStringLiteral("正在下载 ImageMagick %1 (%2)...").arg(targetTag, quantum));
 
+    const QString ext = url.endsWith(QStringLiteral(".zip"), Qt::CaseInsensitive) ? QStringLiteral("zip") : QStringLiteral("7z");
     const QString tempRoot = QDir(QCoreApplication::applicationDirPath()).filePath(QStringLiteral("temp/engine_dl"));
     QDir().mkpath(tempRoot);
-    const QString archivePath = QDir(tempRoot).filePath(QStringLiteral("im_update_%1.7z").arg(targetTag));
+    const QString archivePath = QDir(tempRoot).filePath(QStringLiteral("im_update_%1.%2").arg(targetTag, ext));
     QFile::remove(archivePath);
 
     QFile* outFile = new QFile(archivePath);
@@ -283,11 +541,8 @@ void ImageMagickManager::startDownloadUrl(const QString& url, const QString& tar
         return;
     }
 
-    QNetworkRequest req{QUrl(url)};
-    req.setHeader(QNetworkRequest::UserAgentHeader, QStringLiteral("PhotoZipperCpp/1.0"));
-    req.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::NoLessSafeRedirectPolicy);
-
-    QNetworkReply* reply = m_netManager.get(req);
+    m_netManager.clearConnectionCache();
+    QNetworkReply* reply = m_netManager.get(makeNetworkRequest(QUrl(url), 60000));
     m_activeDownload = reply;
 
     connect(reply, &QNetworkReply::readyRead, this, [reply, outFile]() {
@@ -307,7 +562,7 @@ void ImageMagickManager::startDownloadUrl(const QString& url, const QString& tar
         }
     });
 
-    connect(reply, &QNetworkReply::finished, this, [this, reply, outFile, archivePath, targetTag, quantum]() {
+    connect(reply, &QNetworkReply::finished, this, [this, reply, outFile, archivePath, targetTag, quantum, fallbackUrl]() {
         outFile->flush();
         outFile->close();
         delete outFile;
@@ -315,11 +570,16 @@ void ImageMagickManager::startDownloadUrl(const QString& url, const QString& tar
         m_activeDownload.clear();
 
         if (reply->error() != QNetworkReply::NoError) {
+            const int httpStatus = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
             QFile::remove(archivePath);
+            if (httpStatus == 404 && !fallbackUrl.isEmpty()) {
+                startDownloadUrl(fallbackUrl, targetTag, quantum);
+                return;
+            }
             QDir(QDir(QCoreApplication::applicationDirPath()).filePath(QStringLiteral("temp/engine_dl"))).removeRecursively();
             m_isBusy = false;
             emit busyChanged();
-            setStatus(QStringLiteral("下载已取消或失败: %1").arg(reply->errorString()));
+            setStatus(QStringLiteral("下载已取消或失败: %1").arg(friendlyNetworkError(reply)));
             emit installationFinished(false, m_statusMessage);
             return;
         }
